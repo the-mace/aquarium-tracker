@@ -5,7 +5,7 @@ import database as _db
 from database import row_to_dict, rows_to_list, init_db, get_db
 from routers.ai_analysis import (
     _fmt_test_results, _fmt_inhabitants, _fmt_plants, _fmt_hardscape,
-    _fmt_issues, _fmt_issues_with_id, _fmt_events, _fmt_schedule, _fmt_timeline_rows, _fmt_tank_notes,
+    _fmt_equipment, _fmt_issues, _fmt_issues_with_id, _fmt_events, _fmt_schedule, _fmt_timeline_rows, _fmt_tank_notes,
     _fmt_home_water, _fmt_home_water_block, _baseline_from_fill_rows,
     _message_text,
     build_recommendation_prompt, build_analysis_prompt, build_summary_prompt,
@@ -843,6 +843,33 @@ def test_notes_proposal_prompt_includes_keeper_log():
             "label": None, "detail": "UV reverted to Tue/Thu 12am-3am schedule", "amount": None}]
     prompt = build_notes_proposal_prompt(tank, [], [], [], keeper_log=log)
     assert "UV reverted to Tue/Thu" in prompt
+
+
+def test_notes_proposal_prompt_keeps_changing_details_out_of_notes():
+    tank = {"name": "Shrimp", "water_type": "fresh", "volume_gallons": 5, "notes": "UV 24/7"}
+    prompt = build_notes_proposal_prompt(
+        tank, [], [], [],
+        equipment=[{"id": 1, "category": "uv", "brand": "Acme", "model": "UV1", "notes": "Tue/Thu only"}],
+        dismissed=[{"reason": "Flourish dose changed.", "resolved_at": "2026-11-01 10:00:00"}],
+    )
+    durable, changing = prompt.split("CHANGING DETAILS do not belong in notes")
+    assert "accepted" in durable.split("DURABLE FACTS")[1]
+    assert "dosing products" not in durable.split("DURABLE FACTS")[1]
+    assert "dosing products" in changing
+    assert "never add a changing detail" in prompt
+    assert "[uv] Acme UV1 — notes: Tue/Thu only" in prompt
+    assert "dismissed 2026-11-01 10:00:00: Flourish dose changed." in prompt
+
+
+def test_schedule_and_equipment_notes_keep_newest_text_when_long():
+    note = "OLDEST " + "x" * 600 + " NEWEST"
+    equipment = _fmt_equipment([{"id": 7, "category": "light", "notes": note}], with_ids=True)
+    assert equipment.startswith("  id=7 [light] light")
+    for mode in ("logged", "reference"):
+        schedule = _fmt_schedule([{"category": "dosing", "description": "Flourish",
+                                   "tracking_mode": mode, "notes": note}])
+        assert "NEWEST" in schedule and "OLDEST" not in schedule
+    assert "NEWEST" in equipment and "OLDEST" not in equipment
 
 
 def test_build_home_water_baseline_ignores_temp():

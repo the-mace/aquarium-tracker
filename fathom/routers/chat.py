@@ -18,6 +18,7 @@ from ai_config import CLAUDE_MODEL, CLAUDE_THINKING_DISABLED, CLAUDE_MAX_TOKENS_
 from routers.ai_analysis import (
     _fmt_tank_notes, _fmt_inhabitants, _fmt_schedule, _fmt_goals, _CURRENT_PRACTICES_RULE,
     _fmt_home_water_block, _HOME_WATER_PROMPT_RULE, load_home_water_tests,
+    _EQUIPMENT_HEADER, _fmt_equipment, load_active_equipment,
     _message_text,
 )
 from routers.goals import load_active_goals
@@ -304,15 +305,7 @@ def _build_system_prompt(tank, latest_test, inhabitants, plants, hardscape, open
         parts.append("\nActive Goals:\n" + _fmt_goals(goals))
 
     if equipment:
-        lines = []
-        for e in equipment:
-            label = f"{e.get('brand') or ''} {e.get('model') or ''}".strip() or e.get("category") or "equipment"
-            note = (e.get("notes") or "").strip()
-            line = f"  id={e['id']} [{e.get('category')}] {label}"
-            if note:
-                line += f" — notes: {note[:160]}"
-            lines.append(line)
-        parts.append("\nEquipment:\n" + "\n".join(lines))
+        parts.append(f"\n{_EQUIPMENT_HEADER}\n" + _fmt_equipment(equipment, with_ids=True))
 
     parts.append(
         "\nRecurring schedule (current planned feeding/dosing/maintenance — authoritative for "
@@ -405,11 +398,7 @@ def _gather_tank_context(conn, tank_id: int) -> dict:
             "SELECT id, title, description, status FROM issues WHERE tank_id = ? AND status != 'resolved'",
             (tank_id,),
         ).fetchall()),
-        "equipment": rows_to_list(conn.execute(
-            """SELECT id, category, brand, model, notes FROM tank_equipment
-               WHERE tank_id = ? AND is_active = 1 ORDER BY category, id""",
-            (tank_id,),
-        ).fetchall()),
+        "equipment": load_active_equipment(conn, tank_id),
         "goals": load_active_goals(conn, tank_id),
         "recent_obs": rows_to_list(conn.execute(
             "SELECT text, source, created_at FROM observations WHERE tank_id = ? ORDER BY created_at DESC LIMIT 5",

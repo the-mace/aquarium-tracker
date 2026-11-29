@@ -428,3 +428,38 @@ def test_claude_budgets_leave_room_for_thinking():
     assert CLAUDE_MAX_TOKENS_ANALYSIS >= 4096
     assert CLAUDE_MAX_TOKENS_CHAT >= 4096
     assert ANALYSIS_FAILURE_PREFIX.startswith("AI analysis failed")
+
+
+def test_notes_proposal_gets_dismissals_and_equipment_reaches_every_prompt(client, tank_id, monkeypatch):
+    result_id = _add_test(client, tank_id)
+    conn = sqlite3.connect(_db.DB_PATH)
+    conn.execute("UPDATE tanks SET notes='Old notes' WHERE id=?", (tank_id,))
+    conn.execute("INSERT INTO events (tank_id, event_type, notes) VALUES (?, 'other', 'x')", (tank_id,))
+    conn.execute(
+        "INSERT INTO tank_equipment (tank_id, category, brand, notes) VALUES (?, 'uv', 'Acme', 'Tue/Thu only')",
+        (tank_id,),
+    )
+    conn.executemany(
+        """INSERT INTO tank_notes_proposals (tank_id, proposed_notes, reason, status, resolved_at)
+           VALUES (?, ?, ?, 'dismissed', ?)""",
+        [(tank_id, "Older text", "Older dismissed reason", "2026-10-01 00:00:00"),
+         (tank_id, "Newer text", "Newer dismissed reason", "2026-11-01 00:00:00")],
+    )
+    conn.commit()
+    conn.close()
+    scripted = _install_fake(monkeypatch, [
+        _text_only("Analysis."),
+        _text_only("Summary."),
+        _text_only('{"update_needed": true, "reason": "again", "proposed_notes": "Older text"}'),
+    ])
+
+    asyncio.run(_real_run_ai_analysis(tank_id, "test", result_id))
+
+    prompts = [c["messages"][0]["content"] for c in scripted.calls]
+    assert len(prompts) == 3
+    for prompt in prompts:
+        assert "Acme — notes: Tue/Thu only" in prompt
+    assert prompts[2].index("Newer dismissed reason") < prompts[2].index("Older dismissed reason")
+    assert not _db_rows(
+        "SELECT id FROM tank_notes_proposals WHERE tank_id=? AND status='pending'", (tank_id,)
+    )

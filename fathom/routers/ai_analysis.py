@@ -132,9 +132,11 @@ def _record_analysis_failure(tank_id, trigger_type, trigger_id, error):
 
 from routers.ai_prompts import (
     _CURRENT_PRACTICES_RULE,
+    _EQUIPMENT_HEADER,
     _HOME_WATER_PROMPT_RULE,
     _baseline_from_fill_rows,
     _draft_looks_rough,
+    _fmt_equipment,
     _fmt_events,
     _fmt_goals,
     _fmt_hardscape,
@@ -162,6 +164,7 @@ from routers.ai_prompts import (
     build_notes_proposal_prompt,
     build_recommendation_prompt,
     build_summary_prompt,
+    load_active_equipment,
     load_home_water_tests,
     load_keeper_log,
     with_latest_phosphate,
@@ -223,12 +226,14 @@ async def run_ai_analysis(tank_id: int, trigger_type: str, trigger_id: int):
 
             home_water_tests = load_home_water_tests(conn)
             keeper_log = load_keeper_log(conn, tank_id)
+            equipment = load_active_equipment(conn, tank_id)
 
         client = anthropic.Anthropic(api_key=api_key)
 
         analysis_prompt = build_analysis_prompt(
             tank, test_results, issues, events, inhabitants, plants, hardscape, schedule_rows,
             home_water_tests=home_water_tests, goals=goals, keeper_log=keeper_log,
+            equipment=equipment,
         )
         _, analysis_text = await _claude_text(
             client,
@@ -295,7 +300,7 @@ async def run_ai_analysis(tank_id: int, trigger_type: str, trigger_id: int):
         summary_prompt = build_summary_prompt(
             tank, test_results, issues, inhabitants, plants, hardscape, analysis_text,
             schedule_rows, events, home_water_tests=home_water_tests, goals=goals,
-            keeper_log=keeper_log,
+            keeper_log=keeper_log, equipment=equipment,
         )
         _, summary_text = await _claude_text(
             client,
@@ -325,11 +330,11 @@ async def run_ai_analysis(tank_id: int, trigger_type: str, trigger_id: int):
                 (tank_id, summary_text),
             )
 
-        # After summary: if schedule/events contradict tank notes, propose a notes refresh
+        # After summary: if a durable fact in tank notes is wrong, propose a correction
         # for the user to accept/dismiss on the dashboard (never auto-write notes).
         await _maybe_propose_tank_notes_update(
             client, tank_id, tank, schedule_rows, events, test_results, home_water_tests,
-            keeper_log=keeper_log,
+            keeper_log=keeper_log, equipment=equipment,
         )
 
         logger.info("AI analysis complete for tank %d", tank_id)
@@ -339,9 +344,12 @@ async def run_ai_analysis(tank_id: int, trigger_type: str, trigger_id: int):
         _record_analysis_failure(tank_id, trigger_type, trigger_id, e)
 
 
+_DISMISSED_PROPOSALS_LIMIT = 10
+
+
 async def _maybe_propose_tank_notes_update(client, tank_id, tank, schedule_rows, events, test_results,
-                                          home_water_tests=None, keeper_log=None):
-    """If notes look stale vs schedule/events, store a pending proposal for user confirmation."""
+                                          home_water_tests=None, keeper_log=None, equipment=None):
+    """If notes are wrong about something lasting, store a pending proposal for user confirmation."""
     home_water_tests = home_water_tests or []
     with get_db() as conn:
         pending = conn.execute(
@@ -352,6 +360,14 @@ async def _maybe_propose_tank_notes_update(client, tank_id, tank, schedule_rows,
         if pending:
             logger.info("Notes proposal already pending for tank %d — skipping", tank_id)
             return
+        # A dismissed change comes back reworded, so comparing text can't catch it.
+        # The prompt gets the reasons instead.
+        dismissed = rows_to_list(conn.execute(
+            """SELECT proposed_notes, reason, resolved_at FROM tank_notes_proposals
+               WHERE tank_id = ? AND status = 'dismissed'
+               ORDER BY resolved_at DESC, id DESC LIMIT ?""",
+            (tank_id, _DISMISSED_PROPOSALS_LIMIT),
+        ).fetchall())
 
     # Skip when there's nothing operational to compare against
     if not schedule_rows and not events:
@@ -359,7 +375,7 @@ async def _maybe_propose_tank_notes_update(client, tank_id, tank, schedule_rows,
 
     prompt = build_notes_proposal_prompt(
         tank, schedule_rows, events, test_results, home_water_tests=home_water_tests,
-        keeper_log=keeper_log,
+        keeper_log=keeper_log, equipment=equipment, dismissed=dismissed,
     )
     try:
         _, proposal_raw = await _claude_text(
@@ -377,18 +393,11 @@ async def _maybe_propose_tank_notes_update(client, tank_id, tank, schedule_rows,
         logger.info("No tank notes update needed for tank %d", tank_id)
         return
 
-    with get_db() as conn:
-        # Don't re-offer the exact same proposal the user already dismissed
-        last_dismissed = conn.execute(
-            """SELECT proposed_notes FROM tank_notes_proposals
-               WHERE tank_id = ? AND status = 'dismissed'
-               ORDER BY resolved_at DESC LIMIT 1""",
-            (tank_id,),
-        ).fetchone()
-        if last_dismissed and (last_dismissed[0] or "").strip() == proposal["proposed_notes"]:
-            logger.info("Identical notes proposal already dismissed for tank %d — skipping", tank_id)
-            return
+    if any(d["proposed_notes"].strip() == proposal["proposed_notes"] for d in dismissed):
+        logger.info("Identical notes proposal already dismissed for tank %d — skipping", tank_id)
+        return
 
+    with get_db() as conn:
         conn.execute(
             """INSERT INTO tank_notes_proposals
                (tank_id, proposed_notes, reason, prior_notes, status)
@@ -442,6 +451,7 @@ async def run_test_recommendation(tank_id: int, result_id: int):
             timeline_rows = rows_to_list(conn.execute(_TIMELINE_QUERY, (tank_id,) * 9).fetchall())
 
             home_water_tests = load_home_water_tests(conn)
+            equipment = load_active_equipment(conn, tank_id)
 
         cutoff = (datetime.now(timezone.utc).date() - timedelta(days=28)).isoformat()
         timeline_rows = [r for r in timeline_rows if (r.get("ts") or "")[:10] >= cutoff]
@@ -450,7 +460,7 @@ async def run_test_recommendation(tank_id: int, result_id: int):
 
         prompt = build_recommendation_prompt(
             tank, test_result, recent_tests, issues, inhabitants, schedule_rows, timeline_rows,
-            home_water_tests=home_water_tests, goals=goals,
+            home_water_tests=home_water_tests, goals=goals, equipment=equipment,
         )
         _, recommendation = await _claude_text(
             client,

@@ -26,7 +26,7 @@
     <span>Update tank notes?</span>
   </div>
   <p class="notes-proposal-reason">{{ notes_proposal.reason }}</p>
-  <p class="notes-proposal-hint muted">Recent schedule/events look different from tank notes. Review the proposed notes below — nothing is saved until you accept.</p>
+  <p class="notes-proposal-hint muted">Something in the tank notes looks wrong or no longer belongs there. Review the proposed notes below — nothing is saved until you accept.</p>
   <form method="post" action="/tanks/{{ tank.id }}/notes-proposal/{{ notes_proposal.id }}/accept" class="notes-proposal-form">
     <label class="form-label" for="proposed-notes-{{ notes_proposal.id }}">Proposed notes (editable)</label>
     <textarea id="proposed-notes-{{ notes_proposal.id }}" name="notes" rows="8" class="notes-proposal-textarea">{{ notes_proposal.proposed_notes }}</textarea>

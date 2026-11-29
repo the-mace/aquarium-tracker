@@ -20,7 +20,7 @@ def _fmt_tank_notes(tank):
         "context. Prefer this tank's accepted parameter targets over generic species norms. "
         "Notes may include historical setup details that are no longer current — for water source, "
         "dosing products, equipment settings, and maintenance practices, prefer the recurring schedule, "
-        "recent events, and newer keeper-log entries when those contradict the notes; a dated change "
+        "equipment notes, recent events, and newer keeper-log entries when those contradict the notes; a dated change "
         f"in the notes is superseded by any later-dated entry about the same thing): {notes}"
     )
 
@@ -345,6 +345,42 @@ def _fmt_hardscape(rows):
     return "\n".join(lines)
 
 
+_EQUIPMENT_HEADER = (
+    "Equipment: active items (notes hold current settings; newest dated line wins, and a later-dated "
+    "event or keeper-log entry about the same item overrides them):"
+)
+_STANDING_NOTE_MAX = 400
+
+
+def _fmt_standing_note(row):
+    note = (row.get("notes") or "").strip()
+    if not note:
+        return ""
+    if len(note) > _STANDING_NOTE_MAX:
+        # Ask AI appends dated lines, so the current state is at the end.
+        note = "…" + note[-_STANDING_NOTE_MAX:].lstrip()
+    return f" — notes: {note}"
+
+
+def _fmt_equipment(rows, with_ids=False):
+    if not rows:
+        return "  None"
+    lines = []
+    for r in rows:
+        label = f"{r.get('brand') or ''} {r.get('model') or ''}".strip() or r.get("category") or "equipment"
+        id_bit = f"id={r['id']} " if with_ids and r.get("id") is not None else ""
+        lines.append(f"  {id_bit}[{r.get('category')}] {label}{_fmt_standing_note(r)}")
+    return "\n".join(lines)
+
+
+def load_active_equipment(conn, tank_id):
+    return rows_to_list(conn.execute(
+        """SELECT id, category, brand, model, notes FROM tank_equipment
+           WHERE tank_id = ? AND is_active = 1 ORDER BY category, id""",
+        (tank_id,),
+    ).fetchall())
+
+
 def _fmt_issues(rows):
     if not rows:
         return "  None"
@@ -427,12 +463,12 @@ def _fmt_schedule(rows, with_ids=False):
             interval = r.get("interval_days") or "?"
             last_done = r.get("last_done") or "never"
             next_due = r.get("next_due") or "not set"
-            lines.append(f"  [{cat}{id_bit}] {desc} — every {interval} days, last done {last_done}, next due {next_due}")
+            lines.append(f"  [{cat}{id_bit}] {desc} — every {interval} days, last done {last_done}, next due {next_due}{_fmt_standing_note(r)}")
         else:
             dow = r.get("day_of_week") or "unscheduled"
             tod = r.get("time_of_day")
             when = f"{dow} {tod.upper()}" if tod in ("am", "pm") else dow
-            lines.append(f"  [{cat}{id_bit}] {desc} — {when}")
+            lines.append(f"  [{cat}{id_bit}] {desc} — {when}{_fmt_standing_note(r)}")
     return "\n".join(lines)
 
 
@@ -450,7 +486,7 @@ def _fmt_timeline_rows(rows):
 
 
 def build_recommendation_prompt(tank, test_result, recent_tests, issues, inhabitants, schedule_rows, timeline_rows,
-                                home_water_tests=None, goals=None):
+                                home_water_tests=None, goals=None, equipment=None):
     home_water_tests = home_water_tests or []
     goals = goals or []
     return f"""You are helping during routine aquarium maintenance, right after a water test was just logged. Write a short status update the keeper will read immediately, mid-maintenance.
@@ -458,6 +494,9 @@ def build_recommendation_prompt(tank, test_result, recent_tests, issues, inhabit
 Background context (use this ONLY to judge whether something needs attention — e.g. species-appropriate parameter ranges for the inhabitants below, or whether a scheduled task is overdue. Do NOT summarize or restate this background in your answer; the keeper already knows their own tank contents):
 
 Tank: {tank['name']} ({tank.get('water_type','unknown')} water, {tank.get('volume_gallons','?')} gallons){_fmt_tank_notes(tank)}
+
+{_EQUIPMENT_HEADER}
+{_fmt_equipment(equipment)}
 Inhabitants: {_fmt_inhabitants(inhabitants)}
 Open issues: {_fmt_issues(issues)}
 Active goals (longer-horizon aims — only mention if this test clearly advances or blocks one):
@@ -485,7 +524,8 @@ Now write the actual response. Cover only what's relevant, briefly:
 
 
 def build_analysis_prompt(tank, test_results, issues, events, inhabitants, plants, hardscape,
-                          schedule_rows=None, home_water_tests=None, goals=None, keeper_log=None):
+                          schedule_rows=None, home_water_tests=None, goals=None, keeper_log=None,
+                          equipment=None):
     schedule_rows = schedule_rows or []
     home_water_tests = home_water_tests or []
     goals = goals or []
@@ -501,6 +541,9 @@ Plants:
 
 Hardscape:
 {_fmt_hardscape(hardscape)}
+
+{_EQUIPMENT_HEADER}
+{_fmt_equipment(equipment)}
 
 Recent Test Results (newest first):
 {_fmt_test_results(test_results)}
@@ -545,7 +588,7 @@ Keep your response concise and practical. Use plain text, no markdown formatting
 
 def build_summary_prompt(tank, test_results, issues, inhabitants, plants, hardscape, latest_analysis,
                          schedule_rows=None, events=None, home_water_tests=None, goals=None,
-                         keeper_log=None):
+                         keeper_log=None, equipment=None):
     schedule_rows = schedule_rows or []
     events = events or []
     home_water_tests = home_water_tests or []
@@ -562,6 +605,9 @@ Plants:
 
 Hardscape:
 {_fmt_hardscape(hardscape)}
+
+{_EQUIPMENT_HEADER}
+{_fmt_equipment(equipment)}
 
 Latest Water Parameters:
 {_fmt_test_results(test_results[:1])}
@@ -1013,12 +1059,22 @@ def _parse_goal_progress_updates(raw: str, valid_ids: set[int]) -> list[dict]:
     return out
 
 
+def _fmt_dismissed_proposals(rows):
+    if not rows:
+        return "  None"
+    return "\n".join(f"  dismissed {r.get('resolved_at') or '?'}: {r['reason']}" for r in rows)
+
+
 def build_notes_proposal_prompt(tank, schedule_rows, events, test_results, home_water_tests=None,
-                                keeper_log=None):
-    """Ask Claude whether tank notes should be refreshed from schedule/events."""
+                                keeper_log=None, equipment=None, dismissed=None):
+    """Ask Claude whether a durable fact in tank notes is wrong.
+
+    Details that change belong to their own pages. Tracking them in notes too made
+    nearly every analysis produce another proposal to review.
+    """
     current = (tank.get("notes") or "").strip() or "(empty — no notes set)"
     home_water_tests = home_water_tests or []
-    return f"""You review whether a tank's free-text notes field is out of date versus current practice.
+    return f"""You review whether a tank's free-text notes field contains something wrong. The keeper must review every proposal by hand, so the usual answer is update_needed=false.
 
 Tank: {tank['name']} ({tank.get('water_type','unknown')} water, {tank.get('volume_gallons','?')} gallons)
 
@@ -1027,6 +1083,9 @@ Current tank notes:
 
 Active recurring schedule (authoritative for planned maintenance/dosing/feeding):
 {_fmt_schedule(schedule_rows)}
+
+{_EQUIPMENT_HEADER}
+{_fmt_equipment(equipment)}
 
 Recent events (last 30 days — evidence of actual water source and dosing):
 {_fmt_events(events)}
@@ -1042,31 +1101,44 @@ Fill water readings (tap WC source and/or bottled only — measured incoming wat
 Recent test results with notes (newest first; may record accepted parameter baselines):
 {_fmt_test_results(test_results[:6])}
 
-Decide if the notes need updating so future AI summaries stop using stale practice info.
-Focus only on durable standing facts that notes should capture:
-- water source (spring water vs home tap/well, RO, aging/preconditioning, softener/neutralizer mix)
-- regular dosing products (Equilibrium, Flourish, Prime, Potassium, Iron, etc.)
-- accepted parameter targets/baselines the keeper has explicitly accepted (e.g. KH ~10 is permanent)
-- regular water-change practice when it differs from what notes claim
-- standing equipment settings (e.g. UV/light schedule) when a newer event or keeper-log entry changed them
-- optional: approximate home-water GH/KH when structured home-water readings exist and notes still invent different numbers
+Proposals the keeper already dismissed (newest first; timestamps are UTC):
+{_fmt_dismissed_proposals(dismissed)}
+
+DURABLE FACTS belong in notes (they rarely change and have no other home):
+- tank hardware and setup: dimensions, location, filter media, how the tank was started
+- the kind of water source (spring vs home tap/well, RO, softener/neutralizer), not its readings
+- parameter targets/baselines the keeper has explicitly accepted (e.g. KH ~10 is permanent)
+- the keeper's standing rules and decisions (e.g. never use a given product)
+
+CHANGING DETAILS do not belong in notes; the app tracks them elsewhere and every AI prompt reads them from there:
+- dosing products, amounts and frequency; water-change size, frequency and routine; feeding (schedule and events)
+- equipment settings such as UV/light hours, intensity, flow and heater setpoint (Equipment list, schedule, keeper log)
+- measured values: tank test readings, home-water GH/KH/TDS (test results and fill water readings)
+- livestock and plant counts, births and deaths, current issues, goal progress, recent or temporary changes, and "as of <date>" status lines
+
+Set update_needed=true ONLY when one of these is true:
+(a) a durable fact in the notes is clearly contradicted, or the keeper has explicitly stated a new lasting one (a new water source, a newly accepted target);
+(b) a changing detail in the notes is contradicted by current data AND its current value is recorded in the schedule, Equipment list, or readings above. Events and the keeper log age out of view, so a detail found only there does not qualify: leave it alone.
+
+When update_needed is true:
+- never add a changing detail, and never replace one with its new value; for (b), REMOVE the outdated detail
+- in the same proposal, also remove every other changing detail whose current value is recorded in the schedule, Equipment list, or readings above, so it cannot go stale later
+- keep every durable fact and standing rule that is still true, in the keeper's own wording
+- if something is both (e.g. "use aged tap water, never spring water"), keep the rule and drop only the changing part
 
 Do NOT propose an update for:
-- trivial wording or style differences
-- feeding details (those live on the schedule)
-- one-off events, temporary issues, or inhabitant count changes
-- inventing facts not supported by schedule, events, keeper log, home-water readings, or test notes
-- inventing multi-reading "typical bands" for a parameter from only 1–2 early readings (especially TDS after a new pen) — only revise accepted baselines when notes are clearly wrong vs sustained history or explicit keeper acceptance
-- copying every home-water history row into notes (a single current tap baseline is enough if useful)
+- trivial wording or style differences, or tidying notes when neither (a) nor (b) applies
+- one-off events or temporary issues
+- anything not supported by the data above
+- multi-reading "typical bands" for a parameter from only 1–2 early readings (especially TDS after a new pen) — only revise accepted baselines when the keeper explicitly accepted a new one
+- any change the keeper already dismissed above, however it is worded, unless data dated after that dismissal gives a new reason
 
-Preserve accurate hardware/setup text that is still true (dimensions, filter media, location, etc.).
-If notes are empty but schedule/events establish clear standing practices, you may propose a concise notes block.
+If notes are empty, propose text only for durable facts the keeper has explicitly stated.
 
 Return ONLY a JSON object (no markdown fences, no commentary):
-{{"update_needed": true|false, "reason": "1-2 sentences citing the contradiction", "proposed_notes": "full replacement notes text if update_needed, else empty string"}}
+{{"update_needed": true|false, "reason": "1-2 sentences citing the contradiction and naming anything removed", "proposed_notes": "full replacement notes text if update_needed, else empty string"}}
 
-When update_needed is true, proposed_notes must be the complete new notes field (not a diff),
-similar length/style to the current notes when possible, and must state CURRENT practice only."""
+When update_needed is true, proposed_notes must be the complete new notes field (not a diff)."""
 
 
 def _parse_notes_proposal(raw_text, current_notes):
