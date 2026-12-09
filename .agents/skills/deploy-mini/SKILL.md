@@ -18,10 +18,14 @@ are separate; never copy one over the other without an explicit yes
 3. Run `bin/deploy-mini`. It refuses a dirty mini checkout, backs the mini
    DB up to S3, fast-forwards `main`, installs `requirements.txt`, restarts
    uvicorn, and health-checks `GET /tanks`. "Already up to date" means
-   nothing was pushed since the last deploy.
+   the server is already running `origin/main`: the script compares against
+   `.deployed-sha` (gitignored, in the mini clone), the commit the server was
+   last started from, so a stray `git pull` on the mini cannot make a deploy
+   skip its reinstall and restart.
 4. On "Healthy", spot-check what changed with `bin/mini-logs` (`-n 200`,
    `-f`, `err`) or by loading the changed page on the mini.
-5. On a failed health check the script resets code to the previous SHA and
+5. On a failed health check the script resets code to the commit in
+   `.deployed-sha` (or the pre-pull HEAD if that file is missing) and
    restarts. It does **not** restore the database. If the new code applied a
    schema upgrade on startup (`SCHEMA_VERSION` bump), the DB stays upgraded
    under the old code; the S3 backup taken in step 3 is the restore point.
@@ -39,7 +43,7 @@ Logs live in `~/Library/Logs/fathom/` so they survive restarts: `fathom.log` is 
 
 macOS Application Firewall allow-lists by binary path. The pyenv Python must be added and unblocked or other machines time out on port 8000.
 
-`bin/deploy-mini` refuses a dirty mini checkout, S3-backs up the DB, fast-forwards `origin/main`, installs `requirements.txt` only, kills uvicorn, health-checks `GET /tanks`, and resets to the previous SHA if that check doesn't return 200.
+`bin/deploy-mini` refuses a dirty mini checkout, S3-backs up the DB, fast-forwards `origin/main`, installs `requirements.txt` only, kills uvicorn, health-checks `GET /tanks`, records the deployed commit in `.deployed-sha`, and resets to the previously deployed commit if that check doesn't return 200.
 
 Non-interactive SSH on the mini has a PATH that makes Apple's git hit an Xcode license error. `deploy-mini` prefixes `/opt/homebrew/bin`. The backup cron needs the same prefix so `aws` resolves:
 

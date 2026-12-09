@@ -7,8 +7,12 @@
 #      launchd LaunchDaemon with KeepAlive, so launchd respawns it as user
 #      `rob` with no sudo needed (sudo is only required for the one-time
 #      plist install, not routine restarts)
-#   5. Health-checks the restarted app; auto-rolls back to the previous
-#      commit if the health check fails
+#   5. Health-checks the restarted app; auto-rolls back to the previously
+#      deployed commit if the health check fails
+# .deployed-sha (gitignored, in the mini clone) records the commit the server
+# was last started from. Comparing against it rather than the pre-pull HEAD
+# means a `git pull` done on the mini outside this script still gets its
+# dependencies installed and the server restarted on the next deploy.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -44,7 +48,10 @@ if [ -n "$DIRTY" ]; then
 fi
 
 PREV_SHA="$(run "cd $MINI_REPO && git rev-parse HEAD")"
-echo "==> Currently deployed: $PREV_SHA"
+DEPLOYED_SHA="$(run "cat $MINI_REPO/.deployed-sha 2>/dev/null" || true)"
+echo "==> Mini checkout at: $PREV_SHA"
+echo "==> Server started from: ${DEPLOYED_SHA:-unknown (no .deployed-sha)}"
+ROLLBACK_SHA="${DEPLOYED_SHA:-$PREV_SHA}"
 
 echo "==> Backing up DB to S3 before deploying..."
 run "PATH=/opt/homebrew/bin:\$PATH bash $MINI_REPO/fathom/scripts/backup_db.sh"
@@ -53,11 +60,11 @@ echo "==> Fetching and fast-forwarding main..."
 run "cd $MINI_REPO && git fetch origin && git checkout main && git pull --ff-only origin main"
 NEW_SHA="$(run "cd $MINI_REPO && git rev-parse HEAD")"
 
-if [ "$PREV_SHA" = "$NEW_SHA" ]; then
+if [ "$DEPLOYED_SHA" = "$NEW_SHA" ]; then
     echo "==> Already up to date ($NEW_SHA). Nothing to deploy."
     exit 0
 fi
-echo "==> New commit: $NEW_SHA"
+echo "==> Deploying: $NEW_SHA"
 
 echo "==> Installing/updating dependencies..."
 run "$MINI_REPO/.venv/bin/pip install -r $MINI_REPO/requirements.txt -q"
@@ -70,18 +77,20 @@ echo "==> Health-checking..."
 for i in $(seq 1 "$HEALTH_RETRIES"); do
     CODE="$(health_check)"
     if [ "$CODE" = "200" ]; then
-        echo "==> Healthy (HTTP $CODE). Deployed $PREV_SHA -> $NEW_SHA"
+        run "echo $NEW_SHA > $MINI_REPO/.deployed-sha"
+        echo "==> Healthy (HTTP $CODE). Deployed ${DEPLOYED_SHA:-unknown} -> $NEW_SHA"
         exit 0
     fi
     echo "    attempt $i/$HEALTH_RETRIES: HTTP $CODE, retrying..."
     sleep "$HEALTH_RETRY_DELAY"
 done
 
-echo "ERROR: health check failed after deploy (HTTP $CODE). Rolling back to $PREV_SHA..." >&2
-run "cd $MINI_REPO && git reset --hard $PREV_SHA"
+echo "ERROR: health check failed after deploy (HTTP $CODE). Rolling back to $ROLLBACK_SHA..." >&2
+run "cd $MINI_REPO && git reset --hard $ROLLBACK_SHA"
 run "$MINI_REPO/.venv/bin/pip install -r $MINI_REPO/requirements.txt -q"
 run "pgrep -f 'uvicorn main:app' | xargs -r kill"
 sleep 3
 ROLLBACK_CODE="$(health_check)"
-echo "==> Rolled back to $PREV_SHA. Post-rollback health check: HTTP $ROLLBACK_CODE"
+if [ "$ROLLBACK_CODE" = "200" ]; then run "echo $ROLLBACK_SHA > $MINI_REPO/.deployed-sha"; fi
+echo "==> Rolled back to $ROLLBACK_SHA. Post-rollback health check: HTTP $ROLLBACK_CODE"
 exit 1

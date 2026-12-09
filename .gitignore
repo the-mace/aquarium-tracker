@@ -1,5 +1,8 @@
 # Environment
 .env
+
+# Commit the mini's server was last started from (bin/deploy-mini)
+.deployed-sha
 *.env
 
 # Database & data directory
